@@ -89,6 +89,34 @@ def _get_ollama_client():
     return _ollama_client
 
 
+_FALLBACK_GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+
+_EXCLUDED_MODEL_SUBSTRINGS = ("whisper", "orpheus", "prompt-guard", "tts", "guard", "embed")
+
+
+def _discover_groq_chat_models(client, already_tried: set) -> list[str]:
+    """Dynamically query Groq for active chat models if configured models are unavailable."""
+    try:
+        models_resp = client.models.list()
+        discovered = []
+        for m in getattr(models_resp, "data", []):
+            mid = getattr(m, "id", "")
+            if not mid or mid in already_tried:
+                continue
+            if any(bad in mid.lower() for bad in _EXCLUDED_MODEL_SUBSTRINGS):
+                continue
+            if getattr(m, "active", True):
+                discovered.append(mid)
+        return discovered
+    except Exception as e:
+        logger.warning(f"Failed to dynamically list Groq models: {e}")
+        return []
+
+
 def extract_entities(text_chunk: str) -> dict:
     prompt = EXTRACTION_PROMPT.format(text=text_chunk)
 
@@ -96,13 +124,20 @@ def extract_entities(text_chunk: str) -> dict:
     client = _get_groq_client()
     if client:
         import time
-        # List of models to try in case configured model is decommissioned or rate-limited
         models_to_try = []
-        for m in [settings.GROQ_MODEL, "llama-3.3-70b-versatile", "llama-3.1-8b-instant"]:
+        for m in [settings.GROQ_MODEL, *_FALLBACK_GROQ_MODELS]:
             if m and m not in models_to_try:
                 models_to_try.append(m)
 
-        for target_model in models_to_try:
+        tried = set()
+        idx = 0
+        discovered_added = False
+
+        while idx < len(models_to_try):
+            target_model = models_to_try[idx]
+            idx += 1
+            tried.add(target_model)
+
             for attempt in range(2):
                 try:
                     chat_completion = client.chat.completions.create(
@@ -121,12 +156,17 @@ def extract_entities(text_chunk: str) -> dict:
                     return parsed
                 except Exception as e:
                     logger.error(f"Groq extraction failed on model '{target_model}' (attempt {attempt+1}/2): {e}")
-                    # If model is decommissioned or not found, break out to try next fallback model immediately
                     err_str = str(e).lower()
-                    if "decommissioned" in err_str or "not_found" in err_str or "model_decommissioned" in err_str:
+                    if any(k in err_str for k in ("decommissioned", "not_found", "model_not_found", "does not exist")):
                         break
                     if attempt < 1:
                         time.sleep(1)
+
+            # If all static models were tried without success, discover active Groq models
+            if idx >= len(models_to_try) and not discovered_added:
+                discovered_added = True
+                for dm in _discover_groq_chat_models(client, tried):
+                    models_to_try.append(dm)
 
     # ── Fallback to Ollama (local) ──────────────────────────────
     ollama = _get_ollama_client()

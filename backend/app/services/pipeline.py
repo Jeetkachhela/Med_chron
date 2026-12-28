@@ -149,6 +149,7 @@ def _do_process(file_path: str, case_id: int, db):
     # ── 4. Process each chunk with LLM ───────────────────────────
     import concurrent.futures
 
+    successful_chunks = 0
     logger.info(f"  Starting processing of {len(chunks)} chunks with max_workers=2...")
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         future_to_chunk = {executor.submit(extract_entities, chunk): idx for idx, chunk in enumerate(chunks)}
@@ -160,6 +161,7 @@ def _do_process(file_path: str, case_id: int, db):
                 if not result:
                     continue
 
+                successful_chunks += 1
                 # Capture patient info from the first chunk that has it
                 if result.get("patient_name") and not patient_info.get("name"):
                     patient_info["name"] = result["patient_name"]
@@ -170,6 +172,9 @@ def _do_process(file_path: str, case_id: int, db):
                 logger.info(f"  ✓ Processed chunk {idx+1}/{len(chunks)}")
             except Exception as exc:
                 logger.error(f"Chunk {idx+1}/{len(chunks)} generated an exception: {exc}")
+
+    if chunks and successful_chunks == 0:
+        raise RuntimeError(f"LLM extraction failed for all {len(chunks)} chunks of {os.path.basename(file_path)}.")
 
     # ── 5. Update patient info if we found it ────────────────────
     case = db.query(Case).filter(Case.id == case_id).first()
